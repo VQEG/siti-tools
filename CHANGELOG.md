@@ -1,3 +1,32 @@
+## [0.7.0] - 2026-12-15
+
+### Bug Fixes
+
+- Fix(pu21): accept enum modes in luminance conversion
+
+
+### Features
+
+- Feat(siti): select frame workers automatically
+
+
+### Miscellaneous Tasks
+
+- Chore: bump version to 0.7.0
+
+
+### Performance
+
+- Perf(siti): accelerate frame conversion and metrics
+
+Map integer luma through a per-run lookup table and calculate Sobel
+gradients in row blocks. Reuse private buffers for variance and
+skip first-frame diagnostics when disabled.
+
+Allow bounded parallel metric computation with ordered callbacks.
+Use one worker per logical CPU by default. Reduce the worker count with
+`--threads` to limit peak memory.
+
 ## [0.6.1] - 2026-12-15
 
 ### Bug Fixes
