@@ -10,12 +10,14 @@ on:
     branches: [ main ]
 
 env:
-  FFMPEG_VERSION: "8.0"
+  FFMPEG_VERSION: "9.1"
 
 jobs:
   build:
 
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
@@ -26,34 +28,28 @@ jobs:
       uses: astral-sh/setup-uv@v5
     - name: Set up Python ${{ matrix.python-version }}
       run: uv python install ${{ matrix.python-version }}
-    - name: Cache ffmpeg download
+    - name: Cache FFmpeg
       uses: actions/cache@v4
       id: cache-ffmpeg
       with:
-        path: /opt/ffmpeg/ffmpeg-n${{ env.FFMPEG_VERSION }}-latest-linux64-gpl-${{ env.FFMPEG_VERSION }}.tar.xz
-        key: ${{ runner.os }}-ffmpeg-${{ env.FFMPEG_VERSION }}
-    - name: Download ffmpeg if not cached
+        path: ${{ runner.temp }}/ffmpeg/bin/ffmpeg
+        key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-${{ env.FFMPEG_VERSION }}
+    - name: Install FFmpeg
       if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
       run: |
-        echo "Downloading ffmpeg ${FFMPEG_VERSION}"
-        sudo mkdir -p /opt/ffmpeg
-        wget -q https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n${{ env.FFMPEG_VERSION }}-latest-linux64-gpl-${{ env.FFMPEG_VERSION }}.tar.xz -P /opt/ffmpeg
-    - name: Extract and install ffmpeg
-      run: |
-        echo "Extracting ffmpeg ${FFMPEG_VERSION}"
-        sudo mkdir -p /opt/ffmpeg/extracted
-        sudo tar --strip-components 1 -xf /opt/ffmpeg/ffmpeg-n${{ env.FFMPEG_VERSION }}-latest-linux64-gpl-${{ env.FFMPEG_VERSION }}.tar.xz -C /opt/ffmpeg/extracted
-        echo "Installing ffmpeg ${FFMPEG_VERSION}"
-        sudo cp /opt/ffmpeg/extracted/bin/ffmpeg /usr/bin/ffmpeg
-    - name: Install ffmpeg libs
-      run: |
-        sudo apt-get install libavformat-dev libavcodec-dev libavdevice-dev libavutil-dev libavfilter-dev libswscale-dev
+        archive="ffmpeg-n${FFMPEG_VERSION}-latest-linux64-gpl-${FFMPEG_VERSION}.tar.xz"
+        curl -fSL --retry 3 "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$archive" -o "$RUNNER_TEMP/ffmpeg.tar.xz"
+        mkdir -p "$RUNNER_TEMP/ffmpeg"
+        tar -xf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
+    - name: Add FFmpeg to PATH
+      run: echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
     - name: Install dependencies
       run: |
         uv sync --all-groups
     - name: Generate test sequences
       run: |
-        cd test && ./generate_ffmpeg_sources.sh && cd -
+        ffmpeg -version
+        test/generate_ffmpeg_sources.sh
     - name: Lint with ruff
       run: |
         uv run ruff check src/
