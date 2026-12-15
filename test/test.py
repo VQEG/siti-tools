@@ -566,7 +566,7 @@ def test_frame_metrics(monkeypatch, depth, color_range, settings):
     assert count == len(raw)
     np.testing.assert_allclose(si, expected_si, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(ti, expected_ti, rtol=1e-13, atol=1e-13)
-    assert calc.calculate("synthetic", threads=3) == (si, ti, count)
+    assert calc.calculate("synthetic", threads=1) == (si, ti, count)
 
 
 def test_threaded_frame_limit_and_callbacks():
@@ -590,3 +590,19 @@ def test_limited_range_checked_on_every_frame(monkeypatch):
     assert calc.calculate("synthetic", num_frames=2, threads=4)[2] == 2
     with pytest.raises(RuntimeError, match="limited range"):
         calc.calculate("synthetic", threads=2)
+
+
+@pytest.mark.parametrize("cpus, expected", [(3, 3), (None, 1)])
+def test_auto_threads(monkeypatch, cpus, expected):
+    monkeypatch.setattr(os, "process_cpu_count", lambda: cpus, raising=False)
+    calc = SiTiCalculator()
+    workers = []
+
+    def record_workers(frames, threads):
+        workers.append(threads)
+        return iter(())
+
+    monkeypatch.setattr(calc, "_ordered_metrics", record_workers)
+    calc.calculate("synthetic")
+    calc.calculate("synthetic", threads=2)
+    assert workers == [expected, 2]

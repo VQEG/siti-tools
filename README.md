@@ -178,7 +178,7 @@ input/output:
                         Load settings from previous JSON results file instead of using CLI args
   -n, --num-frames NUM_FRAMES
                         Number of frames to calculate, must be >= 2 (default: unlimited)
-  --threads THREADS     Number of parallel SI/TI workers (default: 1)
+  --threads THREADS     Number of parallel SI/TI workers (default: auto)
   --max-frames MAX_FRAMES
                         Overall number of frames, useful for providing better time estimates from
                         the command-line
@@ -345,9 +345,9 @@ See the `test/generate_raw_siti_values.py` file for an example of how to use tho
 
 The calculator class handles conversion for higher bit depths and HDR.
 
-Use `--threads 2` on the command line or `threads=2` in `calculate()` to process frames in parallel.
-Results and callbacks stay in frame order. Each additional worker needs memory for another frame and temporary arrays, especially at 4K and above.
-Start with two workers and measure throughput on your videos. The default is one worker.
+By default, siti-tools uses one worker per logical CPU and returns results and callbacks in frame order.
+To reduce memory use, especially for 4K or larger videos, limit the worker count with `--threads 2` on the command line or `threads=2` in `calculate()`.
+Use `--threads 1` for sequential processing.
 
 ```python
 import json
@@ -361,7 +361,6 @@ si_ti_calculator = SiTiCalculator(
 si_ti_calculator.calculate(
     path_to_input_file,
     num_frames=3, # only calculate 3 frames
-    threads=2, # optional, defaults to 1
 )
 
 results = si_ti_calculator.get_results()

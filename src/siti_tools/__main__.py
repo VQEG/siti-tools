@@ -85,6 +85,18 @@ def setup_logger(level: int = logging.INFO):
     return logger
 
 
+def _parse_threads(value: str) -> int | None:
+    if value == "auto":
+        return None
+    try:
+        count = int(value)
+    except ValueError:
+        count = 0
+    if count < 1:
+        raise argparse.ArgumentTypeError("expected auto or a positive integer")
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="siti-tools",
@@ -112,9 +124,8 @@ def main():
     )
     group_io.add_argument(
         "--threads",
-        type=int,
-        default=1,
-        help="Number of parallel SI/TI workers (default: 1)",
+        type=_parse_threads,
+        help="Number of parallel SI/TI workers (default: auto)",
     )
     group_io.add_argument(
         "--max-frames",
@@ -228,8 +239,6 @@ def main():
     )
 
     cli_args = parser.parse_args()
-    if cli_args.threads < 1:
-        parser.error("--threads must be at least 1")
 
     setup_logger(logging.DEBUG if cli_args.verbose else logging.INFO)
 

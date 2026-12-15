@@ -687,18 +687,22 @@ class SiTiCalculator:
         input_file: str,
         num_frames=0,
         *,
-        threads: int = 1,
+        threads: Optional[int] = None,
     ) -> Tuple[List[float], List[Union[float, None]], int]:
         """Calculate SI and TI in frame order.
 
         Args:
             input_file (str): Input file path.
             num_frames (int): Frame limit. Zero or None reads the entire file.
-            threads (int): Number of metric workers. Defaults to sequential execution.
+            threads (int): Number of metric workers. None uses the available logical
+                CPU count. Set to 1 for sequential execution.
 
         Returns:
             SI values, TI values (starting at frame two), and frame count.
         """
+        if threads is None:
+            cpu_count = getattr(os, "process_cpu_count", os.cpu_count)
+            threads = cpu_count() or 1
         if threads < 1:
             raise ValueError("threads must be at least 1")
         self.si_values = []
