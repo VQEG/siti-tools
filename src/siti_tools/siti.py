@@ -396,6 +396,8 @@ class SiTiCalculator:
             frame_data: pixel values in the range [0, 1]
         """
 
+        if isinstance(mode, Pu21Mode):
+            mode = mode.value
         if mode == "banding":
             p = [
                 1.070275272,
