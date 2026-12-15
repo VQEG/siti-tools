@@ -1,3 +1,18 @@
+## [0.6.1] - 2026-12-15
+
+### Bug Fixes
+
+- Fix(ci): run tests with FFmpeg 9.1
+
+
+### Miscellaneous Tasks
+
+- Chore: update dev dependencies
+
+- Chore(ci): publish releases to PyPI with OIDC
+
+- Chore: bump version to 0.6.1
+
 ## [0.6.0] - 2026-01-24
 
 ### Miscellaneous Tasks
