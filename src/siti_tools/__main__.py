@@ -111,6 +111,12 @@ def main():
         type=int,
     )
     group_io.add_argument(
+        "--threads",
+        type=int,
+        default=1,
+        help="Number of parallel SI/TI workers (default: 1)",
+    )
+    group_io.add_argument(
         "--max-frames",
         help="Overall number of frames, useful for providing better time estimates from the command-line",
         type=int,
@@ -222,6 +228,8 @@ def main():
     )
 
     cli_args = parser.parse_args()
+    if cli_args.threads < 1:
+        parser.error("--threads must be at least 1")
 
     setup_logger(logging.DEBUG if cli_args.verbose else logging.INFO)
 
@@ -288,6 +296,7 @@ def main():
     si_ti_calculator.calculate(
         cli_args.input,
         num_frames=cli_args.num_frames,
+        threads=cli_args.threads,
     )
 
     if cli_args.format == "json":

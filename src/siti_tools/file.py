@@ -30,7 +30,9 @@ import logging
 logger = logging.getLogger("siti")
 
 
-def read_container(input_file: str) -> Generator[np.ndarray, None, None]:
+def read_container(
+    input_file: str, *, native: bool = False
+) -> Generator[np.ndarray, None, None]:
     """
     Read a multiplexed file via ffmpeg and yield the per-frame Y data.
 
@@ -40,6 +42,7 @@ def read_container(input_file: str) -> Generator[np.ndarray, None, None]:
 
     Args:
         input_file (str): Input file path
+        native (bool): Return unsigned plane views instead of signed copies.
 
     Raises:
         RuntimeError: If no video streams were found or decoding was not possible
@@ -47,39 +50,24 @@ def read_container(input_file: str) -> Generator[np.ndarray, None, None]:
     Yields:
         np.ndarray: The frame data, integer
     """
-    container = av.open(input_file)
+    with av.open(input_file) as container:
+        if not container.streams.video:
+            raise RuntimeError("No video streams found!")
 
-    if not len(container.streams.video):
-        raise RuntimeError("No video streams found!")
+        for frame in container.decode(video=0):
+            fmt = frame.format.name
+            if "yuv" not in fmt:
+                raise RuntimeError(
+                    f"Decoding not yet possible for format {fmt}! Only YUV is supported."
+                )
 
-    for frame in container.decode(video=0):
-        # FIXME: this has been determined experimentally, not sure if it is the
-        # correct way to do that -- the return values seem correct for a white/black
-        # checkerboard pattern
-        if "yuv" not in str(frame.format.name):
-            raise RuntimeError(
-                f"Decoding not yet possible for format {frame.format.name}! Only YUV is supported."
+            # Read Y directly, skipping any alignment padding at the end of each row.
+            dtype = np.dtype(np.uint16 if "p10" in fmt or "p12" in fmt else np.uint8)
+            plane = frame.planes[0]
+            y = np.ndarray(
+                (frame.height, frame.width),
+                dtype=dtype,
+                buffer=plane,
+                strides=(plane.line_size, dtype.itemsize),
             )
-
-        if "p10" in str(frame.format.name):
-            datatype = np.uint16
-        elif "p12" in str(frame.format.name):
-            datatype = np.uint16
-        else:
-            datatype = np.uint8
-
-        try:
-            yield (
-                # The code commented out below does the "standard" conversion of YUV
-                # to grey, using weighting, but it does not actually use the correct
-                # luminance-only Y values.
-                # frame.to_ndarray(format="gray")
-                # choose the Y plane (the first one)
-                np.frombuffer(frame.planes[0], datatype)
-                .reshape(frame.height, frame.width)
-                .astype("int")
-            )
-        except ValueError as e:
-            raise RuntimeError(
-                f"Cannot decode frame. Have you specified the bit depth correctly? Original error: {e}"
-            )
+            yield y if native else y.astype(int)

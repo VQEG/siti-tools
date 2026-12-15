@@ -160,7 +160,7 @@ You can further tune the HDR parameters. The most important ones are the assumed
 Run `siti-tools -h` for a full list of command line options:
 
 ```
-usage: siti-tools [-h] [-s SETTINGS] [-n NUM_FRAMES] [--max-frames MAX_FRAMES] [-f {json,csv}]
+usage: siti-tools [-h] [-s SETTINGS] [-n NUM_FRAMES] [--threads THREADS] [--max-frames MAX_FRAMES] [-f {json,csv}]
                   [-o OUTPUT_FILE] [-v] [--show-histogram] [-q] [--version] [-c {pq,pu21}]
                   [-m {sdr,hdr10,hlg}] [-b {8,10,12}] [-r {limited,full}] [--legacy]
                   [-e {bt1886,inv_srgb}] [-g GAMMA] [--l-max L_MAX] [--l-min L_MIN]
@@ -178,6 +178,7 @@ input/output:
                         Load settings from previous JSON results file instead of using CLI args
   -n, --num-frames NUM_FRAMES
                         Number of frames to calculate, must be >= 2 (default: unlimited)
+  --threads THREADS     Number of parallel SI/TI workers (default: 1)
   --max-frames MAX_FRAMES
                         Overall number of frames, useful for providing better time estimates from
                         the command-line
@@ -342,7 +343,11 @@ ti_value = SiTiCalculator.ti(frame_data, previous_frame_data)
 
 See the `test/generate_raw_siti_values.py` file for an example of how to use those.
 
-Or, you can use the calculator class to do the conversions required for higher bit depths and HDR:
+The calculator class handles conversion for higher bit depths and HDR.
+
+Use `--threads 2` on the command line or `threads=2` in `calculate()` to process frames in parallel.
+Results and callbacks stay in frame order. Each additional worker needs memory for another frame and temporary arrays, especially at 4K and above.
+Start with two workers and measure throughput on your videos. The default is one worker.
 
 ```python
 import json
@@ -356,6 +361,7 @@ si_ti_calculator = SiTiCalculator(
 si_ti_calculator.calculate(
     path_to_input_file,
     num_frames=3, # only calculate 3 frames
+    threads=2, # optional, defaults to 1
 )
 
 results = si_ti_calculator.get_results()

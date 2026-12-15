@@ -22,12 +22,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 import csv
 import io
 import logging
 import os
 import plotille
-from typing import Dict, List, Optional, Tuple, Union, Callable, cast
+from typing import Dict, List, Optional, Tuple, Union, Callable
 from scipy import ndimage
 from enum import Enum
 import numpy as np
@@ -221,15 +224,50 @@ class SiTiCalculator:
         Returns:
             float: SI
         """
-        # TODO: check array dimensions
+        if frame_data.dtype == np.float64 and min(frame_data.shape) >= 3:
+            return SiTiCalculator._sobel_si(frame_data)
 
-        # calculate horizontal/vertical operators
+        # Preserve SciPy's dtype handling for the raw frame API.
         sob_x = ndimage.sobel(frame_data, axis=0)
         sob_y = ndimage.sobel(frame_data, axis=1)
 
         # crop output to valid window, calculate gradient magnitude
         si = np.hypot(sob_x, sob_y)[1:-1, 1:-1].std()
         return si
+
+    @staticmethod
+    def _sobel_si(frame: np.ndarray) -> float:
+        """Compute only interior gradients, reusing scratch space across row blocks."""
+        height, width = frame.shape
+        magnitude = np.empty((height - 2, width - 2))
+        rows = min(64, height - 2)
+        scratch = np.empty((rows + 2, width))
+        other = np.empty((rows, width - 2))
+        for start in range(0, height - 2, rows):
+            block = frame[start : start + rows + 2]
+            gx = magnitude[start : start + rows]
+            n = len(gx)
+            gy = other[:n]
+
+            # Differentiate along one axis and smooth with [1, 2, 1] along the other.
+            dx = scratch[:n, :]
+            np.subtract(block[2:], block[:-2], out=dx)
+            np.add(dx[:, :-2], dx[:, 2:], out=gx)
+            gx += 2 * dx[:, 1:-1]
+
+            dy = scratch[: n + 2, :-2]
+            np.subtract(block[:, 2:], block[:, :-2], out=dy)
+            np.add(dy[:-2], dy[2:], out=gy)
+            gy += 2 * dy[1:-1]
+            np.hypot(gx, gy, out=gx)
+        return SiTiCalculator._scratch_std(magnitude)
+
+    @staticmethod
+    def _scratch_std(values: np.ndarray) -> float:
+        """Population standard deviation, consuming a private float64 buffer."""
+        values -= values.mean()
+        np.square(values, out=values)
+        return np.sqrt(values.mean())
 
     @staticmethod
     def ti(
@@ -251,7 +289,10 @@ class SiTiCalculator:
         if previous_frame_data is None:
             return None
         else:
-            return cast(np.ndarray, frame_data - previous_frame_data).std()
+            difference = frame_data - previous_frame_data
+            if difference.dtype == np.float64:
+                return SiTiCalculator._scratch_std(difference)
+            return difference.std()
 
     @staticmethod
     def eotf_1886(
@@ -530,24 +571,25 @@ class SiTiCalculator:
             limited_min = self.LIMITED_RANGE[self.bit_depth]["min"]
             limited_max = self.LIMITED_RANGE[self.bit_depth]["max"]
 
-            # Check if input is within expected limited range
-            input_min = np.min(frame_data)
-            input_max = np.max(frame_data)
-
-            # Provide a warning if values are outside limited range
-            if input_min < limited_min or input_max > limited_max:
-                raise RuntimeError(
-                    f"Input appears to be full range, but it is treated as limited range! "
-                    f"Input range is [{int(input_min)}-{int(input_max)}]. "
-                    f"Expected range for {self.bit_depth}-bit limited content [{limited_min}-{limited_max}]. "
-                    "Specify the range as full instead."
-                )
-
+            self._validate_limited(frame_data)
             # Normalize from limited range directly to [0, 1]
             return (frame_data - limited_min) / (limited_max - limited_min)
         else:
             # Full range: normalize from [0, 2^bit_depth - 1] to [0, 1]
             return frame_data / (2**self.bit_depth - 1)
+
+    def _validate_limited(self, frame_data):
+        bounds = self.LIMITED_RANGE[self.bit_depth]
+        limited_min, limited_max = bounds["min"], bounds["max"]
+        input_min = np.min(frame_data)
+        input_max = np.max(frame_data)
+        if input_min < limited_min or input_max > limited_max:
+            raise RuntimeError(
+                f"Input appears to be full range, but it is treated as limited range! "
+                f"Input range is [{int(input_min)}-{int(input_max)}]. "
+                f"Expected range for {self.bit_depth}-bit limited content [{limited_min}-{limited_max}]. "
+                "Specify the range as full instead."
+            )
 
     def add_frame_callback(
         self, callback_fn: Callable[[float, Union[float, None], int], None]
@@ -565,127 +607,117 @@ class SiTiCalculator:
             frame_data.flatten(), bins=40, width=78, height=25, x_min=0
         )
 
+    def _convert(self, raw, diagnostics=False):
+        if diagnostics:
+            logger.debug("Original frame data")
+            self._log_frame_data(raw)
+        values = self.normalize_between_0_1(raw)
+        if diagnostics:
+            logger.debug("Frame data after normalization between 0 and 1")
+            self._log_frame_data(values)
+        if self.legacy or self.hdr_mode == HdrMode.HDR10:
+            return values
+        if self.hdr_mode == HdrMode.SDR:
+            values = self.apply_display_model(
+                values, self.eotf_function, self.l_max, self.l_min, self.gamma
+            )
+        elif self.hdr_mode == HdrMode.HLG:
+            values = self.eotf_hlg(values, self.l_min, self.l_max)
+        else:
+            raise RuntimeError(f"Invalid HDR mode '{self.hdr_mode}'")
+        if diagnostics:
+            logger.debug("Frame data after %s display model", self.hdr_mode)
+            self._log_frame_data(values)
+        values = self.oetf_function(values, **self.oetf_function_kwargs)
+        if diagnostics:
+            logger.debug("Frame data after OETF %s", self.oetf_function)
+            self._log_frame_data(values)
+        return values
+
+    def _converted_frames(self, input_file, num_frames):
+        # Build once per calculation so changes to settings take effect on reuse.
+        lut = np.empty(1 << self.bit_depth)
+        limited = self.color_range == ColorRange.LIMITED
+        bounds = self.LIMITED_RANGE[self.bit_depth]
+        valid = slice(bounds["min"], bounds["max"] + 1) if limited else slice(None)
+        lut[valid] = self._convert(np.arange(len(lut))[valid])
+        frames = read_container(input_file, native=True)
+        for i, raw in enumerate(islice(frames, num_frames or None)):
+            if limited:
+                self._validate_limited(raw)
+            if i == 0 and (logger.isEnabledFor(logging.DEBUG) or self.show_histogram):
+                self._convert(raw.astype(int), diagnostics=True)
+            if (
+                not limited
+                and raw.dtype.itemsize * 8 > self.bit_depth
+                and raw.max() >= len(lut)
+            ):
+                # Preserve the original conversion/error for mismatched bit depths.
+                yield self._convert(raw.astype(int))
+            else:
+                yield lut[raw]
+
+    def _metrics(self, frame, previous):
+        si = self.normalize_to_original_si_range(self.si(frame))
+        ti = self.ti(frame, previous)
+        return si, self.normalize_to_original_si_range(ti) if ti is not None else None
+
+    def _ordered_metrics(self, frames, threads):
+        previous = None
+        if threads == 1:
+            for frame in frames:
+                yield self._metrics(frame, previous)
+                previous = frame
+            return
+
+        # Keep at most one outstanding frame pair per worker. Adjacent pairs
+        # share a read-only frame and callbacks always run in decode order.
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            for frame in frames:
+                pending.append(pool.submit(self._metrics, frame, previous))
+                previous = frame
+                if len(pending) == threads:
+                    yield pending.popleft().result()
+            for future in pending:
+                yield future.result()
+
     def calculate(
         self,
         input_file: str,
         num_frames=0,
+        *,
+        threads: int = 1,
     ) -> Tuple[List[float], List[Union[float, None]], int]:
-        """Calculate SI and TI from an input file.
-
-        Returns two arrays and one integer, the first array being the SI values, the
-        second array being the TI values. The first element of the TI value array will
-        always be 0. The integer will be equal to the number of frames read.
-
-        You can also get the results later via .get_results()
+        """Calculate SI and TI in frame order.
 
         Args:
-            input_file (str): input file path
-            num_frames (int): number of frames to calculate. Defaults to 0 (unlimited).
+            input_file (str): Input file path.
+            num_frames (int): Frame limit. Zero or None reads the entire file.
+            threads (int): Number of metric workers. Defaults to sequential execution.
 
         Returns:
-            [[float], [float|None], int]: [si_values], [ti_values], frame count
+            SI values, TI values (starting at frame two), and frame count.
         """
+        if threads < 1:
+            raise ValueError("threads must be at least 1")
         self.si_values = []
         self.ti_values = []
         self.last_input_file = input_file
-        previous_frame_data = None
-
-        current_frame = 0
-        for frame_data in read_container(input_file):
-            self.verbose and logger.debug(f"Frame {current_frame + 1}")
-
-            if current_frame == 0:
-                logger.debug("Original frame data")
-                self._log_frame_data(frame_data)
-
-            # Normalize frame data according to bit depth between 0 and 1.
-            # This will transform [0, 255] to [0, 1], and [0, 1023] to [0, 1] etc.
-            # For limited range, this directly converts from limited range values to [0, 1].
-            frame_data = self.normalize_between_0_1(frame_data)
-
-            if current_frame == 0:
-                logger.debug("Frame data after normalization between 0 and 1")
-                self._log_frame_data(frame_data)
-
-            if self.legacy:
-                # in legacy mode we'll compute the values directly in the SDR domain
-                pass
-            else:
-                if self.hdr_mode == HdrMode.SDR:
-                    frame_data = SiTiCalculator.apply_display_model(
-                        frame_data,
-                        eotf_function=self.eotf_function,
-                        l_max=self.l_max,
-                        l_min=self.l_min,
-                        gamma=self.gamma,
-                    )
-                    if current_frame == 0:
-                        logger.debug(
-                            f"Frame data after apply_display_model for SDR ({self.l_min}, {self.l_max})"
-                        )
-                        self._log_frame_data(frame_data)
-                    frame_data = self.oetf_function(
-                        frame_data, **self.oetf_function_kwargs
-                    )
-                    if current_frame == 0:
-                        logger.debug(
-                            f"Frame data after OETF function {self.oetf_function} with args {self.oetf_function_kwargs}"
-                        )
-                        self._log_frame_data(frame_data)
-                elif self.hdr_mode == HdrMode.HDR10:
-                    # nothing to do, we are already in PQ domain
-                    # TODO allow using Pu21 here?
-                    pass
-                elif self.hdr_mode == HdrMode.HLG:
-                    frame_data = SiTiCalculator.eotf_hlg(
-                        frame_data, self.l_min, self.l_max
-                    )
-                    if current_frame == 0:
-                        logger.debug(
-                            f"Frame data after eotf_hlg for HLG with l_min/l_max settings {self.l_min, self.l_max}"
-                        )
-                        self._log_frame_data(frame_data)
-                    frame_data = self.oetf_function(
-                        frame_data, **self.oetf_function_kwargs
-                    )
-                    if current_frame == 0:
-                        logger.debug(
-                            f"Frame data after OETF function {self.oetf_function} with args {self.oetf_function_kwargs}"
-                        )
-                        self._log_frame_data(frame_data)
-                else:
-                    raise RuntimeError(f"Invalid HDR mode '{self.hdr_mode}'")
-
-            si_value = self.normalize_to_original_si_range(
-                SiTiCalculator.si(frame_data)
-            )
-
-            if current_frame != 0:
-                ti_value = self.normalize_to_original_si_range(
-                    cast(float, SiTiCalculator.ti(frame_data, previous_frame_data))
-                )
-            else:
-                ti_value = None
-
-            logger.debug(f"SI value {np.around(si_value, 3)}")
+        frames = self._converted_frames(input_file, num_frames)
+        for si_value, ti_value in self._ordered_metrics(frames, threads):
+            self.si_values.append(si_value)
             if ti_value is not None:
-                logger.debug(f"TI value {np.around(ti_value, 3)}")
-
-            self.si_values.append(cast(float, si_value))
-            if ti_value is not None:
-                self.ti_values.append(cast(float, ti_value))
-
-            previous_frame_data = frame_data
-
-            current_frame += 1
-
+                self.ti_values.append(ti_value)
+            current_frame = len(self.si_values)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("Frame %d", current_frame)
+                logger.debug("SI value %.3f", si_value)
+                if ti_value is not None:
+                    logger.debug("TI value %.3f", ti_value)
             for callback in self.callbacks:
                 callback(si_value, ti_value, current_frame)
-
-            if num_frames not in [None, 0] and current_frame >= num_frames:
-                return self.si_values, self.ti_values, current_frame
-
-        return self.si_values, self.ti_values, current_frame
+        return self.si_values, self.ti_values, len(self.si_values)
 
     def get_csv_results(self) -> str:
         """
@@ -763,8 +795,9 @@ class SiTiCalculator:
         }
 
     def _log_frame_data(self, frame_data: np.ndarray):
-        logger.debug(
-            f"  [{np.around(np.min(frame_data), 3)}, {np.around(np.max(frame_data), 3)}], mean {np.around(np.mean(frame_data), 3)}, median {np.around(np.median(frame_data), 3)}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"  [{np.around(np.min(frame_data), 3)}, {np.around(np.max(frame_data), 3)}], mean {np.around(np.mean(frame_data), 3)}, median {np.around(np.median(frame_data), 3)}"
+            )
         if self.show_histogram:
             logger.info("\n" + SiTiCalculator.plot_histogram(frame_data))

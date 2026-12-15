@@ -28,6 +28,8 @@ import sys
 import os
 from typing import Dict, List, Tuple, Union
 from numpy import nan as NaN
+import numpy as np
+from scipy import ndimage
 import pytest
 import requests
 from tqdm import tqdm
@@ -39,6 +41,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from siti_tools.file import read_container  # noqa: E402
 from siti_tools.siti import (
     SiTiCalculator,
+    CalculationDomain,
     ColorRange,
     EotfFunction,
     HdrMode,
@@ -521,3 +524,69 @@ class TestSiti:
             frame_cnt += 1
 
         print(f"Frames tested: {frame_cnt}")
+
+
+@pytest.mark.parametrize("depth", [8, 10, 12])
+@pytest.mark.parametrize("color_range", list(ColorRange))
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        dict(legacy=True),
+        dict(hdr_mode=HdrMode.HDR10),
+        dict(hdr_mode=HdrMode.HLG),
+        dict(
+            eotf_function=EotfFunction.INV_SRGB,
+            calculation_domain=CalculationDomain.PU21,
+        ),
+    ],
+)
+def test_frame_metrics(monkeypatch, depth, color_range, settings):
+    """Compare the fast path to full-frame transfer functions and SciPy Sobel."""
+    calc = SiTiCalculator(bit_depth=depth, color_range=color_range, **settings)
+    low, high = 0, (1 << depth) - 1
+    if color_range == ColorRange.LIMITED:
+        bounds = calc.LIMITED_RANGE[depth]
+        low, high = bounds["min"], bounds["max"]
+    dtype = np.uint8 if depth == 8 else np.uint16
+    raw = np.random.default_rng(42).integers(low, high + 1, (4, 69, 83), dtype=dtype)
+    raw[:, 0, :2] = low, high
+    monkeypatch.setattr(
+        "siti_tools.siti.read_container", lambda path, native: iter(raw)
+    )
+
+    frames = [calc._convert(frame.astype(int)) for frame in raw]
+    expected_si = [
+        np.hypot(ndimage.sobel(f, axis=0), ndimage.sobel(f, axis=1))[1:-1, 1:-1].std()
+        * 255
+        for f in frames
+    ]
+    expected_ti = [(b - a).std() * 255 for a, b in zip(frames, frames[1:])]
+    si, ti, count = calc.calculate("synthetic")
+    assert count == len(raw)
+    np.testing.assert_allclose(si, expected_si, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(ti, expected_ti, rtol=1e-13, atol=1e-13)
+    assert calc.calculate("synthetic", threads=3) == (si, ti, count)
+
+
+def test_threaded_frame_limit_and_callbacks():
+    path = os.path.join(os.path.dirname(__file__), "videos", "foreman_cif.y4m")
+    calc = SiTiCalculator(color_range=ColorRange.FULL)
+    si, ti, count = calc.calculate(path, num_frames=5)
+    calls = []
+    calc.add_frame_callback(lambda s, t, i: calls.append((s, t, i)))
+    assert calc.calculate(path, num_frames=5, threads=3) == (si, ti, count)
+    assert calls == list(zip(si, [None] + ti, range(1, 6)))
+    with pytest.raises(ValueError, match="threads"):
+        calc.calculate(path, threads=0)
+
+
+def test_limited_range_checked_on_every_frame(monkeypatch):
+    frames = [np.full((5, 5), value, dtype=np.uint8) for value in (16, 235, 236)]
+    monkeypatch.setattr(
+        "siti_tools.siti.read_container", lambda path, native: iter(frames)
+    )
+    calc = SiTiCalculator()
+    assert calc.calculate("synthetic", num_frames=2, threads=4)[2] == 2
+    with pytest.raises(RuntimeError, match="limited range"):
+        calc.calculate("synthetic", threads=2)
